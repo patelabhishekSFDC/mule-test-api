@@ -16,7 +16,7 @@ Run locally in Anypoint Studio, then `curl http://localhost:8081/api/hello?name=
 - `.github/workflows/deploy.yml` – manual (Actions → mulesoft-deployment-pipeline → Run workflow):
   choose `DEV` / `SIT` / `PROD`, replicas and vCores. Publishes `1.0.0` to Exchange if it
   isn't there yet, then deploys `mule-test-api-dev` / `-sit` / `mule-test-api` (PROD).
-  DEV/SIT deploy to private space `omni-cohort`; PROD uses secret `ANYPOINT_TARGET_PROD`.
+  DEV/SIT deploy to private space `Cloudhub-US-East-2`; PROD uses secret `ANYPOINT_TARGET_PROD`.
 
 ## Required GitHub configuration
 Secrets: `ANYPOINT_CLIENT_ID_{DEV,SIT,PROD}`, `ANYPOINT_CLIENT_SECRET_{DEV,SIT,PROD}`,

@@ -22,7 +22,7 @@
 		<app.name>mule-test-api-dev</app.name>
 		<env>DEV</env>
 		<ch2.env>Sandbox</ch2.env>
-		<target>omni-cohort</target>
+		<target>Cloudhub-US-East-2</target>
 		<replicaCount>1</replicaCount>
 		<vCore>0.1</vCore>
 	</properties>
