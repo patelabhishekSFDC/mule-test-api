@@ -1,4 +1,4 @@
-# sample-hello-api
+# mule-test-api
 
 Minimal Mule 4 app (Mule 4.13.1, Java 17) with a GitHub Actions pipeline that builds,
 runs MUnit tests, publishes to Exchange and deploys to CloudHub 2.0.
@@ -11,39 +11,22 @@ runs MUnit tests, publishes to Exchange and deploys to CloudHub 2.0.
 
 Run locally in Anypoint Studio, then `curl http://localhost:8081/api/hello?name=Mule`.
 
-## Pipeline (`.github/workflows/ci-cd.yml`)
-- **Pull request → main**: build + MUnit tests only.
-- **Push to main**: build, test, deploy to `DEV`.
-- **Manual run (Actions → MuleSoft CI/CD → Run workflow)**: deploy to `DEV`, `SIT` or `PROD`.
+## Pipelines
+- `.github/workflows/build.yml` – on push to `develop` / `main`: packages the app and uploads the JAR.
+- `.github/workflows/deploy.yml` – manual (Actions → mulesoft-deployment-pipeline → Run workflow):
+  choose `DEV` / `SIT` / `PROD`, replicas and vCores. Publishes `1.0.0` to Exchange if it
+  isn't there yet, then deploys `mule-test-api-dev` / `-sit` / `mule-test-api` (PROD).
+  DEV/SIT deploy to private space `mariner-dev-sit-ps`; PROD uses secret `ANYPOINT_TARGET_PROD`.
 
-The app is deployed as `sample-hello-api-<env>` with version `1.0.<run number>`.
+## Required GitHub configuration
+Secrets: `ANYPOINT_CLIENT_ID_{DEV,SIT,PROD}`, `ANYPOINT_CLIENT_SECRET_{DEV,SIT,PROD}`,
+`ANYPOINT_ENV_ID_{DEV,SIT,PROD}`, `ANYPOINT_ORG_ID`, `ANYPOINT_TARGET_PROD`.
+Optional variables: `PUBLIC_URL_{DEV,SIT,PROD}` (this app uses the default CloudHub URL, so leave unset).
+GitHub environments: `DEV`, `SIT`, `PROD`.
 
-## One-time setup
+The deploy workflow rewrites `target`, `environment`, `applicationName`, `replicas`,
+`vCores` and `javaVersion` in `cloudhub2Deployment` and rejects any unresolved `${...}`,
+`instanceType`, enabled autoscaling or `properties` blocks, so keep `pom.xml` free of those.
 
-### 1. Connected App (Anypoint → Access Management → Connected Apps)
-Create an app that **acts on its own behalf (client credentials)** with these scopes on
-the business group and target environments:
-- Exchange: **Exchange Contributor**
-- Runtime Manager: **Create Applications**, **Delete Applications**, **Read Applications**,
-  **Manage Settings**, **Read Servers**
-- General: **View Environment**, **View Organization**
-
-### 2. GitHub repository secrets (Settings → Secrets and variables → Actions)
-| Secret | Value |
-|---|---|
-| `ANYPOINT_CLIENT_ID` | Connected app client ID |
-| `ANYPOINT_CLIENT_SECRET` | Connected app client secret |
-
-### 3. GitHub environments (Settings → Environments)
-Create `DEV`, `SIT`, `PROD` (add required reviewers on `PROD`). Optional variables per
-environment (defaults in brackets):
-| Variable | Meaning |
-|---|---|
-| `ANYPOINT_ENVIRONMENT` | Anypoint environment name [`Sandbox`] |
-| `CH2_TARGET` | CloudHub 2.0 region or private space name [`Cloudhub-US-East-2`] |
-| `REPLICAS` | Replica count [`1`] |
-| `VCORES` | vCores per replica [`0.1`] |
-
-### 4. Org ID
-`groupId` in `pom.xml` must be your Anypoint org / business group ID
-(currently `c8def9ee-896d-4050-8f92-f2590e910673`).
+`groupId` in `pom.xml` must be the Anypoint org ID (`c8def9ee-896d-4050-8f92-f2590e910673`).
+Bump `<version>` to publish a new Exchange version; the same version is otherwise reused.

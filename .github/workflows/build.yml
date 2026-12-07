@@ -1,0 +1,235 @@
+name: MuleSoft Build Pipeline
+run-name: Build | ${{ github.ref_name }} | ${{ github.sha }}
+'on':
+  push:
+    branches:
+    - develop
+    - main
+permissions:
+  contents: read
+env:
+  MAVEN_VERSION: 3.9.11
+jobs:
+  build:
+    name: Build MuleSoft application
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+    - name: Checkout source
+      uses: actions/checkout@v4
+      with:
+        ref: ${{ github.sha }}
+        persist-credentials: false
+    - name: Prepare Maven project and tools
+      id: project
+      shell: bash
+      env:
+        EXPECTED_SOURCE_SHA: ${{ github.sha }}
+      run: |
+        set -euo pipefail
+        echo "::group::Locate and verify the Maven project"
+        set -euo pipefail
+        python3 - <<'PY'
+        import os
+        import subprocess
+        import xml.etree.ElementTree as ET
+        from pathlib import Path
+
+        workspace = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=workspace, text=True).strip()
+        expected = os.environ["EXPECTED_SOURCE_SHA"]
+        print(f"Event ref: {os.environ.get('GITHUB_REF', '')}")
+        print(f"Expected source commit: {expected}")
+        print(f"Checked-out commit: {commit}")
+        if commit != expected:
+            raise SystemExit("Checkout does not match the requested source commit. Deployment stopped.")
+        tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=workspace).decode().split("\0")
+        poms = [Path(name) for name in tracked if name and Path(name).name == "pom.xml"
+                and (workspace / name).is_file()]
+        if not poms:
+            print("Tracked top-level entries in this commit:")
+            entries = subprocess.check_output(["git", "ls-tree", "--name-only", "HEAD"], cwd=workspace, text=True)
+            print(entries)
+            raise SystemExit("No tracked pom.xml exists in the checked-out commit. Commit the Mule application source to the selected branch before running this workflow. Changing Java or cache settings cannot supply a missing project.")
+
+        if Path("pom.xml") in poms:
+            selected = Path("pom.xml")
+        else:
+            mule_poms = []
+            for pom in poms:
+                parsed = ET.parse(workspace / pom).getroot()
+                packaging = next((node.text or "" for node in parsed
+                                  if node.tag.rsplit("}", 1)[-1] == "packaging"), "")
+                if packaging.strip() == "mule-application":
+                    mule_poms.append(pom)
+            candidates = mule_poms or poms
+            if len(candidates) != 1:
+                print("Project POMs found:")
+                for pom in candidates:
+                    print(pom.as_posix())
+                raise SystemExit("Multiple project POMs found. Configure the intended Mule application path before deploying; the workflow will not guess.")
+            selected = candidates[0]
+
+        if any(char in selected.as_posix() for char in "\r\n"):
+            raise SystemExit("Project paths containing newlines are unsupported.")
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            output.write(f"project_dir={selected.parent.as_posix()}\n")
+            output.write(f"pom_path={selected.as_posix()}\n")
+        print(f"Maven project: {selected.as_posix()}")
+        PY
+
+        echo "::endgroup::"
+        echo "::group::Install pinned Apache Maven 3.9.11"
+        set -euo pipefail
+        MAVEN_ARCHIVE_NAME="apache-maven-${MAVEN_VERSION}-bin.tar.gz"
+        MAVEN_DOWNLOAD_URL="https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/${MAVEN_ARCHIVE_NAME}"
+        MAVEN_DOWNLOAD_DIR="$RUNNER_TEMP/maven-download"
+        mkdir -p "$MAVEN_DOWNLOAD_DIR"
+        curl --fail --silent --show-error --location --retry 3 \
+          --connect-timeout 15 --max-time 180 \
+          "$MAVEN_DOWNLOAD_URL" -o "$MAVEN_DOWNLOAD_DIR/$MAVEN_ARCHIVE_NAME"
+        curl --fail --silent --show-error --location --retry 3 \
+          --connect-timeout 15 --max-time 180 \
+          "${MAVEN_DOWNLOAD_URL}.sha512" -o "$MAVEN_DOWNLOAD_DIR/archive.sha512"
+        python3 - <<'PY'
+        import hashlib
+        import os
+        import re
+        from pathlib import Path
+
+        directory = Path(os.environ["RUNNER_TEMP"]) / "maven-download"
+        archive = directory / f"apache-maven-{os.environ['MAVEN_VERSION']}-bin.tar.gz"
+        checksum = (directory / "archive.sha512").read_text().strip()
+        match = re.search(r"\b[0-9a-fA-F]{128}\b", checksum)
+        if not match:
+            raise SystemExit("The Apache Maven SHA-512 checksum is missing or malformed.")
+        with archive.open("rb") as source:
+            actual = hashlib.file_digest(source, "sha512").hexdigest()
+        if actual != match.group(0).lower():
+            raise SystemExit("Apache Maven download checksum mismatch. Build stopped.")
+        print("Apache Maven download checksum verified.")
+        PY
+        tar -xzf "$MAVEN_DOWNLOAD_DIR/$MAVEN_ARCHIVE_NAME" -C "$RUNNER_TEMP"
+        MAVEN_INSTALL_DIR="$RUNNER_TEMP/apache-maven-${MAVEN_VERSION}"
+        echo "$MAVEN_INSTALL_DIR/bin" >> "$GITHUB_PATH"
+        "$MAVEN_INSTALL_DIR/bin/mvn" --version
+
+        echo "::endgroup::"
+    - name: Set up Java 17
+      uses: actions/setup-java@v5
+      with:
+        distribution: temurin
+        java-version: '17'
+        cache: maven
+        cache-dependency-path: ${{ steps.project.outputs.pom_path }}
+    - name: Build MuleSoft application
+      id: build
+      shell: bash
+      env:
+        TARGET_ENV: ${{ github.ref_name == 'main' && 'PROD' || 'DEV' }}
+        APP_NAME: ${{ github.ref_name == 'main' && 'mule-test-api' || 'mule-test-api-dev' }}
+        CLIENT_ID: ${{ secrets[github.ref_name == 'main' && 'ANYPOINT_CLIENT_ID_PROD' || 'ANYPOINT_CLIENT_ID_DEV'] }}
+        CLIENT_SECRET: ${{ secrets[github.ref_name == 'main' && 'ANYPOINT_CLIENT_SECRET_PROD' || 'ANYPOINT_CLIENT_SECRET_DEV'] }}
+        ORG_ID: ${{ secrets.ANYPOINT_ORG_ID }}
+        ENV_ID_DEV: ${{ secrets.ANYPOINT_ENV_ID_DEV }}
+        ENV_ID_SIT: ${{ secrets.ANYPOINT_ENV_ID_SIT }}
+        ENV_ID_PROD: ${{ secrets.ANYPOINT_ENV_ID_PROD }}
+      working-directory: ${{ steps.project.outputs.project_dir }}
+      run: |
+        set -euo pipefail
+        echo "::group::Verify Maven"
+        set -euo pipefail
+        python3 - <<'PY'
+        import os
+        import re
+        import subprocess
+
+        version = subprocess.check_output(["mvn", "--version"], text=True)
+        print(version)
+        plain = re.sub(r"\x1b\[[0-9;]*m", "", version)
+        expected = os.environ["MAVEN_VERSION"]
+        if not re.search(r"\bApache Maven " + re.escape(expected) + r"(?:\s|$)", plain):
+            raise SystemExit(f"Expected Maven {expected}; a different mvn executable is active. Build stopped.")
+        PY
+
+        echo "::endgroup::"
+        echo "::group::Credentials"
+        set -euo pipefail
+        case "$TARGET_ENV" in
+          DEV) ENV_ID="$ENV_ID_DEV" ;;
+          SIT) ENV_ID="$ENV_ID_SIT" ;;
+          PROD) ENV_ID="$ENV_ID_PROD" ;;
+          *) echo "Unsupported environment: $TARGET_ENV"; exit 1 ;;
+        esac
+        for required in CLIENT_ID CLIENT_SECRET ORG_ID ENV_ID; do
+          if [[ -z "${!required}" ]]; then
+            echo "Missing required configuration: $required for $TARGET_ENV."
+            exit 1
+          fi
+        done
+        echo "ENV_ID=$ENV_ID" >> "$GITHUB_ENV"
+
+        export ENV_ID
+
+        echo "::endgroup::"
+        echo "::group::Build"
+        set -euo pipefail
+        mvn -B clean package \
+          -U \
+          -Denv="$TARGET_ENV" \
+          -Dch2.env="$TARGET_ENV" \
+          -Danypoint.clientId="$CLIENT_ID" \
+          -Danypoint.clientSecret="$CLIENT_SECRET" \
+          -Danypoint.org_id="$ORG_ID" \
+          -Danypoint.env_id="$ENV_ID" \
+          -Dapp.name="$APP_NAME" \
+          -DskipTests
+
+        echo "::endgroup::"
+        echo "::group::Checksum"
+        set -euo pipefail
+        python3 - <<'PY'
+        import hashlib
+        import os
+        from pathlib import Path
+
+        jars = [p for p in Path("target").glob("*.jar")
+                if p.is_file() and not p.name.startswith("original-")]
+        if len(jars) != 1:
+            raise SystemExit(f"Expected one deployable JAR in target; found {len(jars)}. Deployment stopped.")
+        jar = jars[0]
+        with jar.open("rb") as source:
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+        Path("target/deployment.sha256").write_text(f"{digest}  {jar.as_posix()}\n")
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            output.write(f"jar_path={jar.resolve().as_posix()}\n")
+        print(f"Saved checksum for {jar.name}.")
+        PY
+
+        echo "::endgroup::"
+    - name: Save build artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: mule-build-${{ github.run_id }}-${{ github.run_attempt }}
+        path: |-
+          ${{ steps.build.outputs.jar_path }}
+          ${{ steps.project.outputs.project_dir }}/target/deployment.sha256
+        if-no-files-found: error
+        retention-days: 7
+    - name: Report build result
+      if: ${{ always() }}
+      shell: bash
+      env:
+        RESULT: ${{ job.status }}
+        PHASE: MuleSoft build
+      run: |
+        python3 - <<'PY'
+        import os
+        status=os.environ['RESULT'].upper()
+        lines=[f"## {os.environ['PHASE']}: {status}", "", f"Branch: `{os.environ['GITHUB_REF_NAME']}`", f"Commit: `{os.environ['GITHUB_SHA']}`"]
+        for key,label in [('TARGET_ENV','Environment'),('APP_NAME','Application'),('SELECTED_TARGET','Target'),('SELECTED_REPLICAS','Replicas'),('SELECTED_VCORES','vCores per replica')]:
+            if os.environ.get(key): lines.append(f"{label}: `{os.environ[key]}`")
+        lines += ['', 'Completion notifications use your GitHub Actions notification preferences.']
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f: f.write('\n'.join(lines)+'\n')
+        print(f"{os.environ['PHASE']}: {status}")
+        PY

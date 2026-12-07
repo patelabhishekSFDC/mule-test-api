@@ -1,0 +1,491 @@
+name: mulesoft-deployment-pipeline
+run-name: Deploy | ${{ inputs.environment }} | ${{ github.ref_name }} | ${{ inputs.replicas }} replicas
+'on':
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target Anypoint / GitHub environment
+        required: true
+        type: choice
+        default: DEV
+        options:
+        - DEV
+        - SIT
+        - PROD
+      replicas:
+        description: Fixed replica count (match your intended allocation)
+        required: true
+        type: number
+        default: 1
+      vcores:
+        description: vCores per replica (select intended allocation)
+        required: true
+        type: choice
+        default: Select vCores
+        options:
+        - Select vCores
+        - '0.1'
+        - '0.2'
+        - '0.5'
+        - '1'
+        - '1.5'
+        - '2'
+        - '2.5'
+        - '3'
+        - '3.5'
+        - '4'
+permissions:
+  contents: read
+env:
+  MAVEN_VERSION: 3.9.11
+concurrency:
+  group: mule-deploy-${{ github.repository }}-${{ inputs.environment }}
+  cancel-in-progress: false
+jobs:
+  deploy:
+    name: Deploy to ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment:
+      name: ${{ inputs.environment }}
+    steps:
+    - name: Checkout source
+      uses: actions/checkout@v4
+      with:
+        ref: ${{ github.sha }}
+        persist-credentials: false
+    - name: Prepare Maven project and tools
+      id: project
+      shell: bash
+      env:
+        EXPECTED_SOURCE_SHA: ${{ github.sha }}
+      run: |
+        set -euo pipefail
+        echo "::group::Locate and verify the Maven project"
+        set -euo pipefail
+        python3 - <<'PY'
+        import os
+        import subprocess
+        import xml.etree.ElementTree as ET
+        from pathlib import Path
+
+        workspace = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=workspace, text=True).strip()
+        expected = os.environ["EXPECTED_SOURCE_SHA"]
+        print(f"Event ref: {os.environ.get('GITHUB_REF', '')}")
+        print(f"Expected source commit: {expected}")
+        print(f"Checked-out commit: {commit}")
+        if commit != expected:
+            raise SystemExit("Checkout does not match the requested source commit. Deployment stopped.")
+        tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=workspace).decode().split("\0")
+        poms = [Path(name) for name in tracked if name and Path(name).name == "pom.xml"
+                and (workspace / name).is_file()]
+        if not poms:
+            print("Tracked top-level entries in this commit:")
+            entries = subprocess.check_output(["git", "ls-tree", "--name-only", "HEAD"], cwd=workspace, text=True)
+            print(entries)
+            raise SystemExit("No tracked pom.xml exists in the checked-out commit. Commit the Mule application source to the selected branch before running this workflow. Changing Java or cache settings cannot supply a missing project.")
+
+        if Path("pom.xml") in poms:
+            selected = Path("pom.xml")
+        else:
+            mule_poms = []
+            for pom in poms:
+                parsed = ET.parse(workspace / pom).getroot()
+                packaging = next((node.text or "" for node in parsed
+                                  if node.tag.rsplit("}", 1)[-1] == "packaging"), "")
+                if packaging.strip() == "mule-application":
+                    mule_poms.append(pom)
+            candidates = mule_poms or poms
+            if len(candidates) != 1:
+                print("Project POMs found:")
+                for pom in candidates:
+                    print(pom.as_posix())
+                raise SystemExit("Multiple project POMs found. Configure the intended Mule application path before deploying; the workflow will not guess.")
+            selected = candidates[0]
+
+        if any(char in selected.as_posix() for char in "\r\n"):
+            raise SystemExit("Project paths containing newlines are unsupported.")
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            output.write(f"project_dir={selected.parent.as_posix()}\n")
+            output.write(f"pom_path={selected.as_posix()}\n")
+        print(f"Maven project: {selected.as_posix()}")
+        PY
+
+        echo "::endgroup::"
+        echo "::group::Install pinned Apache Maven 3.9.11"
+        set -euo pipefail
+        MAVEN_ARCHIVE_NAME="apache-maven-${MAVEN_VERSION}-bin.tar.gz"
+        MAVEN_DOWNLOAD_URL="https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/${MAVEN_ARCHIVE_NAME}"
+        MAVEN_DOWNLOAD_DIR="$RUNNER_TEMP/maven-download"
+        mkdir -p "$MAVEN_DOWNLOAD_DIR"
+        curl --fail --silent --show-error --location --retry 3 \
+          --connect-timeout 15 --max-time 180 \
+          "$MAVEN_DOWNLOAD_URL" -o "$MAVEN_DOWNLOAD_DIR/$MAVEN_ARCHIVE_NAME"
+        curl --fail --silent --show-error --location --retry 3 \
+          --connect-timeout 15 --max-time 180 \
+          "${MAVEN_DOWNLOAD_URL}.sha512" -o "$MAVEN_DOWNLOAD_DIR/archive.sha512"
+        python3 - <<'PY'
+        import hashlib
+        import os
+        import re
+        from pathlib import Path
+
+        directory = Path(os.environ["RUNNER_TEMP"]) / "maven-download"
+        archive = directory / f"apache-maven-{os.environ['MAVEN_VERSION']}-bin.tar.gz"
+        checksum = (directory / "archive.sha512").read_text().strip()
+        match = re.search(r"\b[0-9a-fA-F]{128}\b", checksum)
+        if not match:
+            raise SystemExit("The Apache Maven SHA-512 checksum is missing or malformed.")
+        with archive.open("rb") as source:
+            actual = hashlib.file_digest(source, "sha512").hexdigest()
+        if actual != match.group(0).lower():
+            raise SystemExit("Apache Maven download checksum mismatch. Build stopped.")
+        print("Apache Maven download checksum verified.")
+        PY
+        tar -xzf "$MAVEN_DOWNLOAD_DIR/$MAVEN_ARCHIVE_NAME" -C "$RUNNER_TEMP"
+        MAVEN_INSTALL_DIR="$RUNNER_TEMP/apache-maven-${MAVEN_VERSION}"
+        echo "$MAVEN_INSTALL_DIR/bin" >> "$GITHUB_PATH"
+        "$MAVEN_INSTALL_DIR/bin/mvn" --version
+
+        echo "::endgroup::"
+    - name: Set up Java 17
+      uses: actions/setup-java@v5
+      with:
+        distribution: temurin
+        java-version: '17'
+        cache: maven
+        cache-dependency-path: ${{ steps.project.outputs.pom_path }}
+    - name: Configure selected deployment settings
+      id: settings
+      shell: bash
+      working-directory: ${{ steps.project.outputs.project_dir }}
+      env:
+        TARGET_ENV: ${{ inputs.environment }}
+        PUBLIC_URL: ${{ vars[format('PUBLIC_URL_{0}', inputs.environment)] }}
+        CLIENT_ID: ${{ secrets[inputs.environment == 'DEV' && 'ANYPOINT_CLIENT_ID_DEV' || inputs.environment == 'SIT' && 'ANYPOINT_CLIENT_ID_SIT' || 'ANYPOINT_CLIENT_ID_PROD'] }}
+        CLIENT_SECRET: ${{ secrets[inputs.environment == 'DEV' && 'ANYPOINT_CLIENT_SECRET_DEV' || inputs.environment == 'SIT' && 'ANYPOINT_CLIENT_SECRET_SIT' || 'ANYPOINT_CLIENT_SECRET_PROD'] }}
+        ORG_ID: ${{ secrets.ANYPOINT_ORG_ID }}
+        ENV_ID: ${{ secrets[format('ANYPOINT_ENV_ID_{0}', inputs.environment)] }}
+        TARGET_PROD: ${{ secrets.ANYPOINT_TARGET_PROD }}
+        INPUT_REPLICAS: ${{ inputs.replicas }}
+        INPUT_VCORES: ${{ inputs.vcores }}
+      run: |
+        set -euo pipefail
+        python3 - <<'PY'
+        import json, os, re
+        import xml.etree.ElementTree as ET
+        from pathlib import Path
+
+        def stop(message):
+            raise SystemExit(message)
+
+        def integer(name, low, high):
+            value = os.environ[name].strip()
+            if not re.fullmatch(r'[0-9]+', value) or not low <= int(value) <= high:
+                stop(f'{name} must be a whole number from {low} to {high}.')
+            return str(int(value))
+
+        environment = os.environ['TARGET_ENV']
+        if environment not in {'DEV', 'SIT', 'PROD'}:
+            stop('Select DEV, SIT or PROD.')
+        for key in ('CLIENT_ID', 'CLIENT_SECRET', 'ORG_ID', 'ENV_ID'):
+            if not os.environ.get(key, '').strip():
+                stop(f'Missing required configuration: {key} for {environment}. Existing secret names are listed in SETUP.txt.')
+        replicas = integer('INPUT_REPLICAS', 1, 100)
+        vcores = os.environ['INPUT_VCORES'].strip()
+        if vcores not in {'0.1','0.2','0.5','1','1.5','2','2.5','3','3.5','4'}:
+            stop('Select a vCores size before starting deployment. Match your intended Runtime Manager allocation.')
+        target = 'mariner-dev-sit-ps' if environment in {'DEV','SIT'} else os.environ.get('TARGET_PROD', '').strip()
+        if not target or '${' in target or any(c in target for c in '\r\n'):
+            stop('A valid CloudHub target is required. For PROD, enter a target or configure ANYPOINT_TARGET_PROD.')
+        app_name = 'mule-test-api' + {'DEV':'-dev','SIT':'-sit','PROD':''}[environment]
+        tree = ET.parse('pom.xml')
+        root = tree.getroot()
+        namespace = root.tag.split('}',1)[0][1:] if root.tag.startswith('{') else ''
+        if namespace:
+            ET.register_namespace('', namespace)
+        ET.register_namespace('xsi','http://www.w3.org/2001/XMLSchema-instance')
+        def local(tag): return tag.rsplit('}',1)[-1]
+        def set_value(parent, name, value):
+            children = [n for n in parent if local(n.tag)==name]
+            if len(children)>1: stop(f'Duplicate CloudHub setting: {name}.')
+            node = children[0] if children else ET.SubElement(parent, ('{'+namespace+'}' if namespace else '')+name)
+            node.text=value
+            return node
+
+        deployments=[n for n in root.iter() if local(n.tag)=='cloudhub2Deployment']
+        if not deployments: stop('No local cloudhub2Deployment exists in pom.xml. Configure it before deploying.')
+        for deployment in deployments:
+            for node in list(deployment):
+                if local(node.tag) in {'properties','secureProperties','propertiesFile'}:
+                    deployment.remove(node)
+            # Input-driven settings are explicit even when the POM uses different placeholder names.
+            for name,value in {'target':target,'environment':environment,'applicationName':app_name,
+                               'replicas':replicas,'vCores':vcores,'javaVersion':'17'}.items():
+                set_value(deployment,name,value)
+        tree.write('pom.xml',encoding='UTF-8',xml_declaration=True)
+        public_url=os.environ.get('PUBLIC_URL', '').strip()
+        arguments=[
+            '-Denv='+environment, '-Dch2.env='+environment, '-Dtarget='+target,
+            '-Dapp.name='+app_name, '-DreplicaCount='+replicas, '-DvCore='+vcores,
+            '-Danypoint.clientId='+os.environ['CLIENT_ID'],
+            '-Danypoint.clientSecret='+os.environ['CLIENT_SECRET'],
+            '-Danypoint.org_id='+os.environ['ORG_ID'], '-Danypoint.env_id='+os.environ['ENV_ID'],
+            '-DskipTests',
+        ]
+        if public_url:
+            arguments.insert(-1, '-Durl='+public_url)
+        temp=Path(os.environ['RUNNER_TEMP'])
+        arguments_file=temp/'mule-deploy-arguments.json'
+        fd=os.open(arguments_file,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+        with os.fdopen(fd,'w') as stream: json.dump(arguments,stream)
+        expected={'environment':environment,'target':target,'applicationName':app_name,
+                  'replicas':replicas,'vCores':vcores,'javaVersion':'17'}
+        (temp/'mule-expected-settings.json').write_text(json.dumps(expected))
+        with open(os.environ['GITHUB_OUTPUT'],'a') as output:
+            for key,value in [('app_name',app_name),('target',target),('replicas',replicas),('vcores',vcores)]:
+                output.write(f'{key}={value}\n')
+        print(f'Application: {app_name}\nEnvironment: {environment}\nTarget: {target}\nReplicas: {replicas}\nvCores per replica: {vcores}')
+
+        PY
+    - name: Verify effective deployment settings
+      shell: bash
+      working-directory: ${{ steps.project.outputs.project_dir }}
+      run: |
+        set -euo pipefail
+        python3 - <<'PY'
+        import json, os, subprocess
+        import xml.etree.ElementTree as ET
+        from pathlib import Path
+
+        temp=Path(os.environ['RUNNER_TEMP'])
+        args=json.loads((temp/'mule-deploy-arguments.json').read_text())
+        expected=json.loads((temp/'mule-expected-settings.json').read_text())
+        effective=temp/'mule-effective-pom.xml'
+        try:
+            subprocess.run(['mvn','-B','help:effective-pom','-Doutput='+str(effective),*args],check=True)
+            root=ET.parse(effective).getroot()
+            ns={'m':'http://maven.apache.org/POM/4.0.0'}
+            configs=root.findall("./m:build/m:plugins/m:plugin[m:artifactId='mule-maven-plugin']/m:configuration/m:cloudhub2Deployment",ns)
+            if len(configs)!=1: raise SystemExit('Expected one active CloudHub 2.0 deployment configuration.')
+            deployment=configs[0]
+            for key in ('properties','secureProperties','propertiesFile'):
+                if deployment.find('m:'+key,ns) is not None:
+                    raise SystemExit('Inherited deployment property blocks remain. Remove them from the parent/profile to preserve Runtime Manager properties.')
+            for key,wanted in expected.items():
+                actual=deployment.findtext('m:'+key,default='',namespaces=ns).strip()
+                if actual!=wanted: raise SystemExit(f'Effective deployment setting {key} does not match the selected input. Deployment stopped.')
+            for key in ('muleVersion','connectedAppClientId','connectedAppClientSecret'):
+                value=deployment.findtext('m:'+key,default='',namespaces=ns).strip()
+                if not value or '${' in value: raise SystemExit(f'Deployment setting {key} is missing or unresolved. Configure it in the POM.')
+            if deployment.find('m:instanceType',ns) is not None:
+                raise SystemExit('This form selects vCores. Remove instanceType from the deployment configuration to avoid conflicting sizing models.')
+            for node in deployment.findall('.//m:autoscaling/m:enabled',ns):
+                if (node.text or '').strip().lower()!='false':
+                    raise SystemExit('This workflow selects a fixed replica count; disable autoscaling in the POM before using it.')
+            for node in deployment.findall('.//m:publicUrl',ns):
+                if not (node.text or '').strip() or '${' in node.text:
+                    raise SystemExit('publicUrl is unresolved. Resolve public.url in the POM.')
+            for node in deployment.iter():
+                if node.text and '${' in node.text:
+                    raise SystemExit('Unresolved placeholder remains in CloudHub setting '+node.tag.rsplit('}',1)[-1]+'. Configure its POM property or supported input.')
+            print('Effective deployment settings verified: target, replicas and vCores match the form. No runtime property blocks will be submitted.')
+        finally:
+            effective.unlink(missing_ok=True)
+
+        PY
+    - name: Package selected branch
+      shell: bash
+      working-directory: ${{ steps.project.outputs.project_dir }}
+      run: |
+        set -euo pipefail
+        python3 - <<'PY'
+        import hashlib,json,os,subprocess
+        from pathlib import Path
+        arguments=json.loads((Path(os.environ['RUNNER_TEMP'])/'mule-deploy-arguments.json').read_text())
+        version=subprocess.check_output(['mvn','--version'],text=True)
+        if 'Apache Maven '+os.environ['MAVEN_VERSION'] not in version:
+            raise SystemExit('Unexpected Maven version; deployment stopped.')
+        subprocess.run(['mvn','-B','clean','package','-U',*arguments],check=True)
+        jars=[p for p in Path('target').glob('*.jar') if p.is_file() and not p.name.startswith('original-')]
+        if len(jars)!=1: raise SystemExit('Expected exactly one deployable Mule application JAR.')
+        with jars[0].open('rb') as source: digest=hashlib.file_digest(source,'sha256').hexdigest()
+        Path('target/deployment.sha256').write_text(f'{digest}  {jars[0].as_posix()}\n')
+        PY
+    - name: Publish Mule application to Exchange if needed
+      shell: bash
+      working-directory: ${{ steps.project.outputs.project_dir }}
+      env:
+        CLIENT_ID: ${{ secrets[inputs.environment == 'DEV' && 'ANYPOINT_CLIENT_ID_DEV' || inputs.environment == 'SIT' && 'ANYPOINT_CLIENT_ID_SIT' || 'ANYPOINT_CLIENT_ID_PROD'] }}
+        CLIENT_SECRET: ${{ secrets[inputs.environment == 'DEV' && 'ANYPOINT_CLIENT_SECRET_DEV' || inputs.environment == 'SIT' && 'ANYPOINT_CLIENT_SECRET_SIT' || 'ANYPOINT_CLIENT_SECRET_PROD'] }}
+        RUNNER_TEMP: ${{ runner.temp }}
+      run: |
+        set -euo pipefail
+        python3 - <<'PY'
+        import base64, hashlib, json, os, subprocess, urllib.error, urllib.parse, urllib.request
+        import xml.etree.ElementTree as ET
+        from pathlib import Path
+
+        temp = Path(os.environ["RUNNER_TEMP"])
+        args = json.loads((temp / "mule-deploy-arguments.json").read_text())
+        effective = temp / "mule-exchange-effective-pom.xml"
+        settings_path = temp / "mule-exchange-settings.xml"
+
+        try:
+            subprocess.run(
+                ["mvn", "-B", "help:effective-pom", "-Doutput=" + str(effective), *args],
+                check=True,
+            )
+            ns = {"m": "http://maven.apache.org/POM/4.0.0"}
+            project = ET.parse(effective).getroot()
+
+            def required(parent, path, label):
+                value = parent.findtext(path, default="", namespaces=ns).strip()
+                if not value or "${" in value:
+                    raise SystemExit(f"{label} is missing or unresolved in the effective POM.")
+                return value
+
+            group_id = required(project, "m:groupId", "Maven groupId")
+            artifact_id = required(project, "m:artifactId", "Maven artifactId")
+            version = required(project, "m:version", "Maven version")
+            distribution = project.find("m:distributionManagement", ns)
+            if distribution is None:
+                raise SystemExit("Exchange publication requires distributionManagement in the effective POM.")
+            repository_name = "snapshotRepository" if version.endswith("-SNAPSHOT") else "repository"
+            repository = distribution.find("m:" + repository_name, ns)
+            if repository is None:
+                raise SystemExit(f"Exchange publication requires distributionManagement/{repository_name} in the effective POM.")
+            repository_id = required(repository, "m:id", "Exchange repository id")
+            repository_url = required(repository, "m:url", "Exchange repository URL")
+            parsed_url = urllib.parse.urlparse(repository_url)
+            allowed_hosts = {
+                "maven.anypoint.mulesoft.com",
+                "maven.eu1.anypoint.mulesoft.com",
+                "maven.ca1.platform.mulesoft.com",
+                "maven.jp1.platform.mulesoft.com",
+                "maven.gov.anypoint.mulesoft.com",
+            }
+            if parsed_url.scheme != "https" or parsed_url.hostname not in allowed_hosts:
+                raise SystemExit("The effective POM repository is not an approved Anypoint Exchange Maven Facade URL.")
+
+            group_path = group_id.replace(".", "/")
+            asset_pom_url = repository_url.rstrip("/") + f"/{group_path}/{artifact_id}/{version}/{artifact_id}-{version}.pom"
+            credential = f"~~~Client~~~:{os.environ['CLIENT_ID']}~?~{os.environ['CLIENT_SECRET']}"
+            token = base64.b64encode(credential.encode()).decode()
+            request = urllib.request.Request(
+                asset_pom_url,
+                headers={"Authorization": "Basic " + token},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    status = response.status
+            except urllib.error.HTTPError as error:
+                status = error.code
+
+            if status == 200:
+                print(f"Exchange asset {group_id}:{artifact_id}:{version} already exists; skipping publication.")
+            elif status == 404:
+                print(f"Exchange asset {group_id}:{artifact_id}:{version} is not present; publishing it.")
+                settings_file = Path.home() / ".m2" / "settings.xml"
+                if settings_file.exists():
+                    settings_root = ET.parse(settings_file).getroot()
+                else:
+                    settings_root = ET.Element("{http://maven.apache.org/SETTINGS/1.0.0}settings")
+                settings_ns = settings_root.tag[1:].split("}", 1)[0] if settings_root.tag.startswith("{") else ""
+                if settings_ns:
+                    ET.register_namespace("", settings_ns)
+                prefix = "{" + settings_ns + "}" if settings_ns else ""
+                servers = next((node for node in settings_root if node.tag.rsplit("}", 1)[-1] == "servers"), None)
+                if servers is None:
+                    servers = ET.SubElement(settings_root, prefix + "servers")
+                server = next(
+                    (node for node in servers if node.tag.rsplit("}", 1)[-1] == "server"
+                     and next((child.text or "" for child in node if child.tag.rsplit("}", 1)[-1] == "id"), "") == repository_id),
+                    None,
+                )
+                if server is None:
+                    server = ET.SubElement(servers, prefix + "server")
+                for key, value in (
+                    ("id", repository_id),
+                    ("username", "~~~Client~~~"),
+                    ("password", os.environ["CLIENT_ID"] + "~?~" + os.environ["CLIENT_SECRET"]),
+                ):
+                    node = next((child for child in server if child.tag.rsplit("}", 1)[-1] == key), None)
+                    if node is None:
+                        node = ET.SubElement(server, prefix + key)
+                    node.text = value
+                ET.ElementTree(settings_root).write(settings_path, encoding="UTF-8", xml_declaration=True)
+                settings_path.chmod(0o600)
+                try:
+                    subprocess.run(
+                        ["mvn", "-B", "-s", str(settings_path), "deploy", "-DmuleDeploy=false", *args],
+                        check=True,
+                    )
+                finally:
+                    settings_path.unlink(missing_ok=True)
+
+                try:
+                    with urllib.request.urlopen(request, timeout=30) as response:
+                        verified = response.status
+                except urllib.error.HTTPError as error:
+                    verified = error.code
+                if verified != 200:
+                    raise SystemExit(f"Exchange publication did not verify; Maven Facade returned HTTP {verified}.")
+
+                jars = [path for path in Path("target").glob("*.jar")
+                        if path.is_file() and not path.name.startswith("original-")]
+                if len(jars) != 1:
+                    raise SystemExit("Expected exactly one deployable Mule application JAR after Exchange publication.")
+                with jars[0].open("rb") as source:
+                    digest = hashlib.file_digest(source, "sha256").hexdigest()
+                (Path("target") / "deployment.sha256").write_text(f"{digest}  {jars[0].as_posix()}\n")
+                print("Exchange publication verified; deployment artifact checksum refreshed.")
+            else:
+                raise SystemExit(f"Exchange artifact lookup failed with HTTP {status}; publication stopped.")
+        finally:
+            effective.unlink(missing_ok=True)
+            settings_path.unlink(missing_ok=True)
+        PY
+    - name: Deploy to CloudHub 2.0
+      shell: bash
+      working-directory: ${{ steps.project.outputs.project_dir }}
+      run: |
+        set -euo pipefail
+        sha256sum --check target/deployment.sha256
+        python3 - <<'PY'
+        import json,os,subprocess
+        from pathlib import Path
+        arguments=json.loads((Path(os.environ['RUNNER_TEMP'])/'mule-deploy-arguments.json').read_text())
+        jars=[p for p in Path('target').glob('*.jar') if p.is_file() and not p.name.startswith('original-')]
+        if len(jars)!=1: raise SystemExit('Expected exactly one deployable Mule application JAR.')
+        subprocess.run(['mvn','-B','mule:deploy','-Dmule.artifact='+str(jars[0].resolve()),*arguments],check=True)
+        PY
+    - name: Clean temporary deployment files
+      if: ${{ always() }}
+      shell: bash
+      run: |
+        rm -f "$RUNNER_TEMP/mule-deploy-arguments.json" "$RUNNER_TEMP/mule-expected-settings.json" "$RUNNER_TEMP/mule-effective-pom.xml"
+    - name: Report deployment result
+      if: ${{ always() }}
+      shell: bash
+      env:
+        RESULT: ${{ job.status }}
+        PHASE: MuleSoft deployment
+        TARGET_ENV: ${{ inputs.environment }}
+        APP_NAME: ${{ steps.settings.outputs.app_name }}
+        SELECTED_TARGET: ${{ steps.settings.outputs.target }}
+        SELECTED_REPLICAS: ${{ steps.settings.outputs.replicas }}
+        SELECTED_VCORES: ${{ steps.settings.outputs.vcores }}
+      run: |
+        python3 - <<'PY'
+        import os
+        status=os.environ['RESULT'].upper()
+        lines=[f"## {os.environ['PHASE']}: {status}", "", f"Branch: `{os.environ['GITHUB_REF_NAME']}`", f"Commit: `{os.environ['GITHUB_SHA']}`"]
+        for key,label in [('TARGET_ENV','Environment'),('APP_NAME','Application'),('SELECTED_TARGET','Target'),('SELECTED_REPLICAS','Replicas'),('SELECTED_VCORES','vCores per replica')]:
+            if os.environ.get(key): lines.append(f"{label}: `{os.environ[key]}`")
+        lines += ['', 'Completion notifications use your GitHub Actions notification preferences.']
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f: f.write('\n'.join(lines)+'\n')
+        print(f"{os.environ['PHASE']}: {status}")
+        PY
