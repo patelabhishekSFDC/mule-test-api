@@ -21,7 +21,7 @@
 		     and rewrite target, environment, applicationName, replicas and vCores directly -->
 		<app.name>mule-test-api-dev</app.name>
 		<env>DEV</env>
-		<ch2.env>DEV</ch2.env>
+		<ch2.env>Sandbox</ch2.env>
 		<target>omni-cohort</target>
 		<replicaCount>1</replicaCount>
 		<vCore>0.1</vCore>

@@ -200,6 +200,8 @@ jobs:
         if not target or '${' in target or any(c in target for c in '\r\n'):
             stop('A valid CloudHub target is required. For PROD, enter a target or configure ANYPOINT_TARGET_PROD.')
         app_name = 'mule-test-api' + {'DEV':'-dev','SIT':'-sit','PROD':''}[environment]
+        # This business group only has a Sandbox environment; every selection deploys there.
+        anypoint_env = 'Sandbox'
         tree = ET.parse('pom.xml')
         root = tree.getroot()
         namespace = root.tag.split('}',1)[0][1:] if root.tag.startswith('{') else ''
@@ -221,13 +223,13 @@ jobs:
                 if local(node.tag) in {'properties','secureProperties','propertiesFile'}:
                     deployment.remove(node)
             # Input-driven settings are explicit even when the POM uses different placeholder names.
-            for name,value in {'target':target,'environment':environment,'applicationName':app_name,
+            for name,value in {'target':target,'environment':anypoint_env,'applicationName':app_name,
                                'replicas':replicas,'vCores':vcores,'javaVersion':'17'}.items():
                 set_value(deployment,name,value)
         tree.write('pom.xml',encoding='UTF-8',xml_declaration=True)
         public_url=os.environ.get('PUBLIC_URL', '').strip()
         arguments=[
-            '-Denv='+environment, '-Dch2.env='+environment, '-Dtarget='+target,
+            '-Denv='+environment, '-Dch2.env='+anypoint_env, '-Dtarget='+target,
             '-Dapp.name='+app_name, '-DreplicaCount='+replicas, '-DvCore='+vcores,
             '-Danypoint.clientId='+os.environ['CLIENT_ID'],
             '-Danypoint.clientSecret='+os.environ['CLIENT_SECRET'],
@@ -240,13 +242,13 @@ jobs:
         arguments_file=temp/'mule-deploy-arguments.json'
         fd=os.open(arguments_file,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
         with os.fdopen(fd,'w') as stream: json.dump(arguments,stream)
-        expected={'environment':environment,'target':target,'applicationName':app_name,
+        expected={'environment':anypoint_env,'target':target,'applicationName':app_name,
                   'replicas':replicas,'vCores':vcores,'javaVersion':'17'}
         (temp/'mule-expected-settings.json').write_text(json.dumps(expected))
         with open(os.environ['GITHUB_OUTPUT'],'a') as output:
             for key,value in [('app_name',app_name),('target',target),('replicas',replicas),('vcores',vcores)]:
                 output.write(f'{key}={value}\n')
-        print(f'Application: {app_name}\nEnvironment: {environment}\nTarget: {target}\nReplicas: {replicas}\nvCores per replica: {vcores}')
+        print(f'Application: {app_name}\nEnvironment: {environment} (Anypoint: {anypoint_env})\nTarget: {target}\nReplicas: {replicas}\nvCores per replica: {vcores}')
 
         PY
     - name: Verify effective deployment settings
