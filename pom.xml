@@ -4,7 +4,7 @@
 	<modelVersion>4.0.0</modelVersion>
 
 	<!-- groupId must be the Anypoint org / business group ID for Exchange publication -->
-	<groupId>c8def9ee-896d-4050-8f92-f2590e910673</groupId>
+	<groupId>6532180a-1fbf-4f5a-bd16-a00c851d06a4</groupId>
 	<artifactId>mule-test-api</artifactId>
 	<version>1.0.0</version>
 	<packaging>mule-application</packaging>
@@ -22,7 +22,7 @@
 		<app.name>mule-test-api-dev</app.name>
 		<env>DEV</env>
 		<ch2.env>DEV</ch2.env>
-		<target>mariner-dev-sit-ps</target>
+		<target>omni-cohort</target>
 		<replicaCount>1</replicaCount>
 		<vCore>0.1</vCore>
 	</properties>

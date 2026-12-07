@@ -196,7 +196,7 @@ jobs:
         vcores = os.environ['INPUT_VCORES'].strip()
         if vcores not in {'0.1','0.2','0.5','1','1.5','2','2.5','3','3.5','4'}:
             stop('Select a vCores size before starting deployment. Match your intended Runtime Manager allocation.')
-        target = 'mariner-dev-sit-ps' if environment in {'DEV','SIT'} else os.environ.get('TARGET_PROD', '').strip()
+        target = 'omni-cohort' if environment in {'DEV','SIT'} else os.environ.get('TARGET_PROD', '').strip()
         if not target or '${' in target or any(c in target for c in '\r\n'):
             stop('A valid CloudHub target is required. For PROD, enter a target or configure ANYPOINT_TARGET_PROD.')
         app_name = 'mule-test-api' + {'DEV':'-dev','SIT':'-sit','PROD':''}[environment]
