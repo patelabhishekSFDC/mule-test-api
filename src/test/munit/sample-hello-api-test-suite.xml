@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+	xmlns:munit="http://www.mulesoft.org/schema/mule/munit"
+	xmlns:munit-tools="http://www.mulesoft.org/schema/mule/munit-tools"
+	xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/munit http://www.mulesoft.org/schema/mule/munit/current/mule-munit.xsd
+http://www.mulesoft.org/schema/mule/munit-tools http://www.mulesoft.org/schema/mule/munit-tools/current/mule-munit-tools.xsd">
+
+	<munit:config name="sample-hello-api-test-suite.xml" />
+
+	<munit:test name="hello-with-name-test" description="Greets the supplied name">
+		<munit:behavior>
+			<munit:set-event doc:name="Set query param">
+				<munit:attributes value="#[{ queryParams: { name: 'Mule' } }]" />
+			</munit:set-event>
+		</munit:behavior>
+		<munit:execution>
+			<flow-ref doc:name="Build greeting" name="build-greeting-subflow" />
+		</munit:execution>
+		<munit:validation>
+			<munit-tools:assert-that doc:name="Assert message" expression="#[payload.message]" is="#[MunitTools::equalTo('Hello, Mule!')]" />
+		</munit:validation>
+	</munit:test>
+
+	<munit:test name="hello-default-name-test" description="Defaults to World">
+		<munit:execution>
+			<flow-ref doc:name="Build greeting" name="build-greeting-subflow" />
+		</munit:execution>
+		<munit:validation>
+			<munit-tools:assert-that doc:name="Assert message" expression="#[payload.message]" is="#[MunitTools::equalTo('Hello, World!')]" />
+		</munit:validation>
+	</munit:test>
+
+	<munit:test name="health-test" description="Health endpoint returns UP">
+		<munit:execution>
+			<flow-ref doc:name="Health" name="get-health-flow" />
+		</munit:execution>
+		<munit:validation>
+			<munit-tools:assert-that doc:name="Assert UP" expression="#[payload.status]" is="#[MunitTools::equalTo('UP')]" />
+		</munit:validation>
+	</munit:test>
+</mule>

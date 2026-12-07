@@ -1,0 +1,8 @@
+target/
+.mule/
+.DS_Store
+.classpath
+.project
+.settings/
+${sys:mule.home}/
+*.log

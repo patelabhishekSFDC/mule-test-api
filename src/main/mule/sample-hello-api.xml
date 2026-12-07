@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+	xmlns:http="http://www.mulesoft.org/schema/mule/http"
+	xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+	xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd">
+
+	<!-- GET /api/hello?name=World -->
+	<flow name="get-hello-flow">
+		<http:listener doc:name="GET /api/hello" config-ref="HTTP_Listener_config" path="/api/hello" allowedMethods="GET" />
+		<flow-ref doc:name="Build greeting" name="build-greeting-subflow" />
+	</flow>
+
+	<sub-flow name="build-greeting-subflow">
+		<logger level="INFO" doc:name="Log request" message="Hello request received for name=#[attributes.queryParams.name default 'World']" />
+		<ee:transform doc:name="Build greeting">
+			<ee:message>
+				<ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+	message: p('app.greeting') ++ ", " ++ (attributes.queryParams.name default "World") ++ "!",
+	environment: p('env') default "local",
+	timestamp: now()
+}]]></ee:set-payload>
+			</ee:message>
+		</ee:transform>
+	</sub-flow>
+
+	<!-- GET /api/health -->
+	<flow name="get-health-flow">
+		<http:listener doc:name="GET /api/health" config-ref="HTTP_Listener_config" path="/api/health" allowedMethods="GET" />
+		<ee:transform doc:name="Health status">
+			<ee:message>
+				<ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ status: "UP" }]]></ee:set-payload>
+			</ee:message>
+		</ee:transform>
+	</flow>
+</mule>
